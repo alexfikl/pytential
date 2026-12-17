@@ -185,8 +185,15 @@ class IdentityMapper(IdentityMapperBase[[]]):
 
         return replace(expr, densities=densities, kernel_arguments=kernel_arguments)
 
+    def map_integrate(self, expr: pp.Integrate) -> ArithmeticExpression:
+        operand = self.rec_arith(expr.operand)
+        if operand is expr.operand:
+            return expr
+
+        return replace(expr, operand=operand)
+
     def map_scalar_kernel_expression(
-            self, expr: pp.ScalarKernelWrapper) -> ArithmeticExpression:
+            self, expr: pp.ScalarKernelExpression) -> ArithmeticExpression:
         kernel_arguments = constantdict({
             name: componentwise(self.rec_arith, arg)
             for name, arg in expr.kernel_arguments.items()
@@ -198,7 +205,7 @@ class IdentityMapper(IdentityMapperBase[[]]):
         )):
             return expr
 
-        replace(expr, kernel=expr.kernel, kernel_arguments=kernel_arguments)
+        return replace(expr, kernel_arguments=kernel_arguments)
 
     def map_interpolation(self, expr: pp.Interpolation):
         operand = self.rec_arith(expr.operand)
@@ -1012,8 +1019,13 @@ class StringifyMapper(BaseStringifyMapper):
                     expr.kernel_arguments),
                 kernel_str)
 
+    def map_integrate(self, expr: pp.Integrate, enclosing_prec: int):
+        return "Integrate[{}]({})".format(
+                stringify_where(expr.dofdesc),
+                self.rec(expr.operand, PREC_NONE))
+
     def map_scalar_kernel_expression(
-            self, expr: pp.ScalarKernelWrapper, enclosing_prec: int):
+            self, expr: pp.ScalarKernelExpression, enclosing_prec: int):
         return f"{expr.kernel}"
 
     def map_interpolation(self, expr: pp.Interpolation, enclosing_prec: int):

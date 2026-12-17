@@ -1867,7 +1867,7 @@ def laplace(ambient_dim: int, operand: ArithmeticExpression) -> ArithmeticExpres
 # }}}
 
 
-# {{{ KernelExpression
+# {{{ kernel expressions
 
 @expr_dataclass()
 class ScalarKernelExpression(ExpressionNode):
@@ -1950,66 +1950,172 @@ def as_expr_kernel(
 
     from pytools import ndindex
 
-    if isinstance(kernel. ScalarKernel):
+    if isinstance(kernel, ScalarKernel):
         return _as_expr_scalar_kernel(kernel)
     elif isinstance(kernel, SystemKernel):
         components = np.empty(kernel.shape, dtype=object)
         for i in ndindex(kernel.shape):
             components[i] = _as_expr_scalar_kernel(kernel[i])
+        return components
     else:
         raise TypeError(f"unsupported kernel type: {type(kernel)}")
 
 
+@expr_dataclass()
+class Integrate(ExpressionNode):
+    """A deferred surface integral of :attr:`operand`.
+
+    For an eager version, use :func:`integral` directly.
+
+    .. autoattribute:: operand
+    .. autoattribute:: dofdesc
+    """
+
+    operand: ArithmeticExpression
+    dofdesc: DOFDescriptor
+
+
+@for_each_expression
+def integrate(
+        operand: ArithmeticExpression, *,
+        dofdesc: DOFDescriptorLike | None = None,
+    ) -> ArithmeticExpression:
+    return Integrate(operand, as_dofdesc(dofdesc))
+
+
 def make_int_g(expr: OperandTc) -> OperandTc:
+    import pymbolic.primitives as prim
     from sumpy.kernel import SourceTransformationRemover, TargetTransformationRemover
 
     sxr = SourceTransformationRemover()
     txr = TargetTransformationRemover()
 
-    import pymbolic.primitives as prim
-
     from pytential.symbolic.mappers import IdentityMapper, flatten
 
     class IntGExpander(IdentityMapper):
+        is_inside_integrate: bool
+        dofdesc: DOFDescriptor
+
+        def __init__(
+                self,
+                *,
+                is_inside_integrate: bool = False,
+                dofdesc: DOFDescriptor | None = None,
+            ) -> None:
+            self.is_inside_integrate = is_inside_integrate
+            self.dofdesc = as_dofdesc(dofdesc)
+
         def map_scalar_kernel_expression(
                 self, expr: ScalarKernelExpression
             ) -> ArithmeticExpression:
-            # NOTE: `map_product` should catch all of these. expressions outside
-            # of a product of the form `K * sigma` are not allowed
-            raise NotImplementedError
+            raise ValueError("bare 'ScalarKernelExpression' is not allowed")
+
+        def map_integrate(self, expr: Integrate) -> ArithmeticExpression:
+            result = IntGExpander(
+                is_inside_integrate=True, dofdesc=expr.dofdesc
+            )(expr.operand)
+
+            if result is expr.operand:
+                raise ValueError(f"'integrate' must wrap a kernel expression: {result}")
+
+            return result
+
+        def map_int_g(self, expr: IntG) -> ArithmeticExpression:
+            return IdentityMapper.map_int_g(IntGExpander(), expr)
+
+        def map_sum(self, expr: prim.Sum) -> ArithmeticExpression:
+            results = []
+            changed = False
+            for child in expr.children:
+                result = self.rec(child)
+                if self.is_inside_integrate and result is child:
+                    raise ValueError(
+                        f"'integrate' must wrap a kernel expression: {result}"
+                    )
+
+                changed = changed or result is not child
+                results.append(result)
+
+            if not changed:
+                return expr
+
+            return prim.flattened_sum(results)
 
         def map_product(self, expr: prim.Product) -> ArithmeticExpression:
-            expr = flatten(expr)
-            if not isinstance(expr, prim.Product):
-                return self.rec(expr)
+            result = prim.flattened_product(expr.children)
+            if not isinstance(result, prim.Product):
+                return self.rec(result)
 
-            kernel = None
-            density: ArithmeticExpression = 1
-            for child in expr.children:
-                if isinstance(child, ScalarKernelExpression):
-                    if kernel is not None:
-                        raise ValueError(f"cannot nest kernels: {expr}")
+            # 1. distribute over sums
+            factors = list(result.children)
+            for i, factor in enumerate(factors):
+                if isinstance(factor, prim.Sum):
+                    results = []
+                    changed = False
+                    for child in factor.children:
+                        term = prim.Product((*factors[:i], child, *factors[i+1:]))
+                        result = self.rec(term)
 
-                    kernel = child
-                else:
-                    density *= self.rec(child)
+                        if self.is_inside_integrate and result is term:
+                            raise ValueError(
+                                f"'integrate' must wrap a kernel expression: {result}"
+                            )
 
-            if kernel is None:
-                return density
+                        changed = changed or result is not term
+                        results.append(result)
 
-            target_kernel = sxr(kernel.kernel)
-            source_kernels = (txr(kernel.kernel),)
+                    if not changed:
+                        return super().map_product(expr)
+
+                    return prim.flattened_sum(results)
+
+            # 2. if there are no sums in the current product, look for kernels
+            kernels = [
+                factor for factor in factors
+                if isinstance(factor, ScalarKernelExpression)
+            ]
+
+            if len(kernels) > 1:
+                raise ValueError("cannot multiply 'ScalarKernelExpressions'")
+
+            if not kernels:
+                if self.is_inside_integrate:
+                    raise ValueError(
+                        f"'integrate' must wrap a kernel expression: {expr}"
+                    )
+
+                return super().map_product(expr)
+
+            # 3. construct density
+            kernel, = kernels
+            density = prim.flattened_product(
+                self.rec(factor) for factor in factors if factor is not kernel
+            )
+
+            if prim.is_number(density) and density == 1:
+                raise ValueError("bare 'ScalarKernelExpression' is not allowed")
+
+            source = self.dofdesc
+            if source != DEFAULT_DOFDESC:
+                if kernel.source != DEFAULT_DOFDESC and source != kernel.source:
+                    raise ValueError(
+                        f"conflicting source dof descriptors: {kernel.source} "
+                        f"(expected {self.dofdesc})"
+                    )
+            else:
+                source = kernel.source
+
             return IntG(
-                target_kernel=target_kernel,
-                source_kernels=source_kernels,
+                target_kernel=sxr(kernel.kernel),
+                source_kernels=(txr(kernel.kernel),),
                 densities=(density,),
                 qbx_forced_limit=kernel.qbx_forced_limit,
-                source=kernel.source,
+                source=source,
                 target=kernel.target,
                 kernel_arguments=kernel.kernel_arguments,
             )
 
-    return IntGExpander()(expr)
+    return flatten(IntGExpander()(expr))
 
 # }}}
 
@@ -2027,6 +2133,22 @@ def hashable_kernel_args(
         hashable_args.append((key, val))
 
     return tuple(hashable_args)
+
+
+def as_kernel_arguments(
+        kernel_arguments: KernelArgumentLike | None = None,
+        **kwargs: Operand,
+    ) -> KernelArgumentMapping:
+    if kernel_arguments is None:
+        kernel_arguments = {}
+
+    if isinstance(kernel_arguments, tuple):
+        kernel_arguments = dict(kernel_arguments)
+
+    if kwargs:
+        kernel_arguments = {**kernel_arguments, **kwargs}
+
+    return constantdict(kernel_arguments)
 
 
 @expr_dataclass(init=False, hash=False)
@@ -2434,9 +2556,14 @@ def S(
              "Choosing default to '+1'.", stacklevel=2)
         qbx_forced_limit = +1
 
-    return int_g_vec(
-            kernel, density, qbx_forced_limit, source, target,
-            kernel_arguments, **kwargs)
+    expr = as_expr_kernel(
+        kernel,
+        qbx_forced_limit=qbx_forced_limit,
+        source=source,
+        target=target,
+        kernel_arguments=as_kernel_arguments(kernel_arguments, **kwargs))
+
+    return make_int_g(expr * density)
 
 
 def tangential_derivative(
