@@ -266,10 +266,10 @@ class LaplaceBeltramiOperator(BeltramiOperator):
         Dp = partial(sym.Dp, knl, qbx_forced_limit="avg", kernel_arguments=context)
 
         def Wl(operand: sym.ExpressionNode) -> sym.ExpressionNode:
-            return sym.Ones() * sym.integral(self.ambient_dim, self.dim, operand)
+            return sym.Ones()*sym.surface_integral(self.ambient_dim, self.dim, operand)
 
         def Wr(operand: sym.ExpressionNode) -> sym.ExpressionNode:
-            return sym.Ones() * sym.integral(self.ambient_dim, self.dim, operand)
+            return sym.Ones()*sym.surface_integral(self.ambient_dim, self.dim, operand)
 
         # }}}
 

@@ -294,7 +294,7 @@ Elementary numerics
 
 .. autofunction:: elementwise_max
 
-.. autofunction:: integral
+.. autofunction:: surface_integral
 
 .. autofunction:: area
 .. autofunction:: mean
@@ -337,19 +337,23 @@ Layer potentials
 .. autoclass:: KernelArgumentMapping
 .. autoclass:: KernelArgumentLike
 
+.. autoclass:: ScalarKernelExpression
+
+.. autofunction:: as_kernel_expr
+.. autofunction:: expand_kernel_expr
+.. autofunction:: integral
+
 .. autoclass:: IntG
     :show-inheritance:
     :undoc-members:
     :members: mapper_method
-
-.. autofunction:: int_g_dsource
-.. autofunction:: int_g_vec
 
 .. autofunction:: S
 .. autofunction:: Sp
 .. autofunction:: Spp
 .. autofunction:: D
 .. autofunction:: Dp
+
 .. autofunction:: normal_derivative
 .. autofunction:: tangential_derivative
 
@@ -1858,8 +1862,11 @@ def grad_mv(
 
 def grad(
         ambient_dim: int,
-        operand: ArithmeticExpression | ScalarKernelExpression
-    ) -> ObjectArray1D[ArithmeticExpression]:
+        operand: (
+            ArithmeticExpression
+            | ScalarKernelExpression
+            | obj_array.ObjectArrayND[ArithmeticExpression | ScalarKernelExpression])
+    ) -> ObjectArrayND[ArithmeticExpression]:
     """
     :returns: the *ambient_dim*-dimensional gradient of *operand*.
     """
@@ -1870,6 +1877,12 @@ def grad(
             replace(operand, kernel=AxisSourceDerivative(i, operand.kernel))
             for i in range(ambient_dim)
         ])
+    if isinstance(operand, obj_array.ObjectArray):
+        result = np.empty((ambient_dim, *operand.shape), dtype=object)
+        for i in np.ndindex(operand.shape):
+            result[(slice(None), *i)] = grad(ambient_dim, operand[i])
+
+        return from_numpy(result)
     else:
         return from_numpy(grad_mv(ambient_dim, operand).as_vector())
 
@@ -2607,6 +2620,7 @@ def D(
         kernel_arguments: KernelArgumentLike | None = None,
         ambient_dim: int | None = None,
         dim: int | None = None,
+        use_directional_derivative: bool = True,
         **kwargs: Operand,
     ) -> OperandTc:
     if qbx_forced_limit is _unspecified:
@@ -2624,16 +2638,27 @@ def D(
     if dim is None:
         dim = ambient_dim - 1
 
-    n = normal(ambient_dim, dim, dofdesc=source).as_vector()
-    expr = as_kernel_expr(
-        kernel,
-        qbx_forced_limit=qbx_forced_limit,
-        source=source,
-        target=target,
-        kernel_arguments=as_kernel_arguments(kernel_arguments, **kwargs),
-    )
+    if use_directional_derivative:
+        return int_g_dsource(
+                ambient_dim,
+                normal(ambient_dim, dim, source),
+                kernel,
+                density,
+                qbx_forced_limit=qbx_forced_limit,
+                source=source, target=target,
+                kernel_arguments=kernel_arguments,
+                **kwargs).xproject(0)
+    else:
+        n = normal(ambient_dim, dim, dofdesc=source).as_vector()
+        expr = as_kernel_expr(
+            kernel,
+            qbx_forced_limit=qbx_forced_limit,
+            source=source,
+            target=target,
+            kernel_arguments=as_kernel_arguments(kernel_arguments, **kwargs),
+        )
 
-    return integral(ambient_dim, dim, n @ (grad(ambient_dim, expr) * density))
+        return integral(ambient_dim, dim, n @ (grad(ambient_dim, expr) * density))
 
 
 def Dp(
@@ -2645,6 +2670,7 @@ def Dp(
         kernel_arguments: KernelArgumentLike | None = None,
         ambient_dim: int | None = None,
         dim: int | None = None,
+        use_directional_derivative: bool = True,
         **kwargs: Operand,
     ) -> OperandTc:
     if qbx_forced_limit is _unspecified:
@@ -2669,6 +2695,7 @@ def Dp(
            kernel_arguments=kernel_arguments,
            ambient_dim=ambient_dim,
            dim=dim,
+           use_directional_derivative=use_directional_derivative,
            **kwargs)
 
     return n @ grad(ambient_dim, Dk)

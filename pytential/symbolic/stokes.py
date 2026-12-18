@@ -625,7 +625,7 @@ class HsiaoKressExteriorStokesOperator(StokesOperator):
         self.eta = eta
 
     def _farfield(self, mu, qbx_forced_limit):
-        length = sym.integral(self.ambient_dim, self.dim, 1)
+        length = sym.surface_integral(self.ambient_dim, self.dim, 1)
         return self.stokeslet.apply(
                 -self.omega / length,
                 mu,
@@ -641,7 +641,7 @@ class HsiaoKressExteriorStokesOperator(StokesOperator):
         # see :meth:`pytential.symbolic.mappers.LocationTagger._default_dofdesc`
         dd = sym.DOFDescriptor(None, discr_stage=sym.QBX_SOURCE_STAGE1)
 
-        int_sigma = sym.integral(self.ambient_dim, self.dim, sigma, dofdesc=dd)
+        int_sigma = sym.surface_integral(self.ambient_dim, self.dim, sigma, dofdesc=dd)
         meanless_sigma = sym.cse(sigma - sym.mean(self.ambient_dim, self.dim, sigma))
 
         op_k = self.stresslet.apply(sigma, normal, mu,

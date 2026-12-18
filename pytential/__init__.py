@@ -74,7 +74,7 @@ _set_up_errors()
 def _integral_op(discr: Discretization):
     from pytential import bind, sym
     return bind(discr,
-            sym.integral(
+            sym.surface_integral(
                 discr.ambient_dim, discr.dim, sym.var("integrand")))
 
 
@@ -93,7 +93,7 @@ def _norm_2_op(discr: Discretization, num_components: int | None):
         integrand = sym.abs(sym.var("integrand"))**2
 
     return bind(discr,
-            sym.integral(discr.ambient_dim, discr.dim, integrand))
+            sym.surface_integral(discr.ambient_dim, discr.dim, integrand))
 
 
 @memoize_on_first_arg

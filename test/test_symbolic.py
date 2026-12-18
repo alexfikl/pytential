@@ -625,60 +625,65 @@ def test_system_kernel_int_g(lpot_name: str, dim: int) -> None:
 
     mu = sym.var("mu")
 
-    # TODO:
-    # 1. How to do nested kernels? we need a sym.integrate involved in here?
-    #   - `sym.integrate(kernel1 * sym.integrate(kernel * density))`
-    # 2. What do with target vs source derivatives?
-    #   - Add a flag to .grad()? .source_grad and .target_grad?
-    # 3. How to handle dots inside vs outside of the integrals?
-    #   - sym.integrate((kernel.grad() @ normal) * density)
-    #   - sym.integrate(kernel.grad() * density) @ normal?
-    #   - we also have tagging, which should tell the expression where it lives.
-
     if lpot_name == "scalar_s":
-        knl = sym.as_expr_kernel(LaplaceKernel(dim))
-        expr = knl * sigma
+        knl = sym.as_kernel_expr(LaplaceKernel(dim))
+        expr = sym.integral(dim, dim - 1, knl * sigma)
     elif lpot_name == "scalar_sp":
-        # FIXME: wrong: grad is not a target derivative
-        knl = sym.as_expr_kernel(LaplaceKernel(dim))
-        expr = np.einsum("i,i->", knl.grad(), normal) * sigma
+        knl = sym.as_kernel_expr(LaplaceKernel(dim))
+        expr = normal @ sym.grad(dim, sym.integral(dim, dim - 1, knl * sigma))
     elif lpot_name == "scalar_spp":
-        # FIXME: wrong: grad is not a target derivative
-        knl = sym.as_expr_kernel(LaplaceKernel(dim))
-        expr = np.einsum("ij,i,j->", knl.grad().grad(), normal, normal) * sigma
+        knl = sym.as_kernel_expr(LaplaceKernel(dim))
+        expr = np.einsum(
+            "ij,i,j->",
+            sym.grad(dim, sym.grad(dim, knl)), normal, normal) * sigma
+        expr = normal @ (normal @ sym.integral(
+            dim, dim - 1, sym.grad(dim, sym.grad(dim, knl)) * sigma))
     elif lpot_name == "scalar_d":
-        # NOTE: right: grad is a source derivative so this should work?
-        knl = sym.as_expr_kernel(LaplaceKernel(dim))
-        expr = np.einsum("i,i->", knl.grad(), normal) * sigma
+        knl = sym.as_kernel_expr(LaplaceKernel(dim))
+        expr = sym.integral(
+                dim, dim - 1,
+                np.einsum("i,i->", sym.grad(dim, knl), normal) * sigma
+        )
     elif lpot_name == "scalar_dp":
-        # FIXME: wrong: grad is a source derivative
-        knl = sym.as_expr_kernel(LaplaceKernel(dim))
-        expr = np.einsum("ij,i,j->", knl.grad().grad(), normal, normal) * sigma
+        knl = sym.as_kernel_expr(LaplaceKernel(dim))
+        expr = normal @ sym.grad(dim, sym.integral(
+            dim, dim - 1,
+            np.einsum("i,i->", normal, sym.grad(dim, knl) * sigma)
+        ))
     elif lpot_name == "stokeslet":
-        knl = sym.as_expr_kernel(StokesletSystemKernel(dim),
+        knl = sym.as_kernel_expr(StokesletSystemKernel(dim),
                                  kernel_arguments={"mu": mu})
-        expr = np.einsum("ij,j->i", knl, q)
+        expr = sym.integral(dim, dim - 1, np.einsum("ij,j->i", knl, q))
     elif lpot_name == "stresslet":
-        knl = sym.as_expr_kernel(StressletSystemKernel(dim),
+        knl = sym.as_kernel_expr(StressletSystemKernel(dim),
                                  kernel_arguments={"mu": mu})
-        expr = np.einsum("ijk,j,k->i", knl, q, normal)
+        expr = sym.integral(dim, dim - 1, np.einsum("ijk,j,k->i", knl, q, normal))
     elif lpot_name == "stresslet_from_stokeslet":
         # FIXME: wrong: no way to do arithmetic on these kernel things? maybe
         # it works with more einsums in there, should be (I think? see Pozrikidis)
         #   S_{ijk} = -d K / d_j \delta_ik
         #             + \mu (d G_{ij} / d_k + d G_{kj} / d_i)
-        u = sym.as_expr_kernel(StokesletSystemKernel(dim), kernel_arguments={"mu": mu})
-        p = sym.as_expr_kernel(LaplaceKernel(dim))
+        u = sym.as_kernel_expr(StokesletSystemKernel(dim), kernel_arguments={"mu": mu})
+        p = sym.as_kernel_expr(LaplaceKernel(dim))
 
-        knl = -p.grad() + mu * (u.grad() + u.grad().T)
-        expr = np.einsum("ijk,i,k->j", knl, q, normal)
+        du = sym.grad(dim, u)
+        dp = sym.grad(dim, p)
+
+        knl = (
+            np.einsum("ik,j->ijk", np.eye(dim), dp)
+            - mu * np.einsum("kij->ijk", du)
+            - mu * np.einsum("ikj->ijk", du)
+        )
+        expr = sym.integral(
+            dim, dim - 1,
+            np.einsum("ijk,i,k->j", knl, q, normal)
+        )
     else:
         raise ValueError(f"unknown 'lpot_name': {lpot_name!r}")
 
     from pytential.symbolic.mappers import flatten
 
-    expr = flatten(expr)
-    int_g_expr = flatten(sym.make_int_g(expr, qbx_forced_limit="avg"))
+    int_g_expr = flatten(expr)
 
     print("Result:")
     if isinstance(expr, np.ndarray):
