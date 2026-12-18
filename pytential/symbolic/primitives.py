@@ -1666,6 +1666,11 @@ def surface_integral(
         ) -> OperandTc:
     """A surface integral of *operand*."""
 
+    import pymbolic.primitives as prim
+
+    if prim.is_zero(operand):
+        return operand
+
     dofdesc = as_dofdesc(dofdesc)
     return node_sum(
             area_element(ambient_dim, dim, dofdesc)

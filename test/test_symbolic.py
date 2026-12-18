@@ -628,7 +628,7 @@ def test_system_kernel_int_g(lpot_name: str, dim: int) -> None:
     # TODO:
     # 1. How to do nested kernels? we need a sym.integrate involved in here?
     #   - `sym.integrate(kernel1 * sym.integrate(kernel * density))`
-    # 2. What do with target vs soruce derivatives?
+    # 2. What do with target vs source derivatives?
     #   - Add a flag to .grad()? .source_grad and .target_grad?
     # 3. How to handle dots inside vs outside of the integrals?
     #   - sym.integrate((kernel.grad() @ normal) * density)
