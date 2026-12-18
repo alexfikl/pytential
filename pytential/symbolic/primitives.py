@@ -24,7 +24,7 @@ THE SOFTWARE.
 """
 
 from collections.abc import Mapping
-from dataclasses import field
+from dataclasses import field, replace
 from functools import partial
 from typing import (
     TYPE_CHECKING,
@@ -414,8 +414,8 @@ __all__ = (  # ruff:ignore[unsorted-dunder-all]
 
     "NumReferenceDerivative", "NodeSum", "NodeMax", "NodeMin", "node_sum",
     "node_max", "node_min", "ElementwiseSum", "ElementwiseMax", "ElementwiseMin",
-    "elementwise_sum", "elementwise_max", "elementwise_min", "integral", "Ones",
-    "ones_vec", "area", "mean",
+    "elementwise_sum", "elementwise_max", "elementwise_min", "integral",
+    "surface_integral", "Ones", "ones_vec", "area", "mean",
     "IterativeInverse",
 
     "Interpolation", "interpolate",
@@ -439,6 +439,10 @@ __all__ = (  # ruff:ignore[unsorted-dunder-all]
 
 
 # {{{ helpers
+
+
+class _unspecified:  # ruff:ignore[non-camel-case-class-name]
+    pass
 
 
 @expr_dataclass()
@@ -1654,7 +1658,7 @@ def node_min(expr: ArithmeticExpression) -> ArithmeticExpression:
     return NodeMin(expr)
 
 
-def integral(
+def surface_integral(
             ambient_dim: int,
             dim: int,
             operand: OperandTc,
@@ -1760,7 +1764,7 @@ def area(ambient_dim: int,
          DOFDescriptorLike = None) -> ArithmeticExpression:
     dofdesc = as_dofdesc(dofdesc)
     return cse(
-            integral(ambient_dim, dim, Ones(dofdesc), dofdesc), "area",
+            integral(ambient_dim, dim, Ones(dofdesc), dofdesc=dofdesc), "area",
             cse_scope.DISCRETIZATION)
 
 
@@ -1769,7 +1773,7 @@ def mean(ambient_dim: int,
          operand: OperandTc,
          dofdesc: DOFDescriptorLike = None) -> OperandTc:
     return (
-            integral(ambient_dim, dim, operand, dofdesc)
+            integral(ambient_dim, dim, operand, dofdesc=dofdesc)
             / area(ambient_dim, dim, dofdesc))
 
 # }}}
@@ -1847,12 +1851,22 @@ def grad_mv(
     return d.resolve(d.dnabla(ambient_dim) * d(operand))
 
 
-def grad(ambient_dim: int,
-         operand: ArithmeticExpression) -> ObjectArray1D[ArithmeticExpression]:
+def grad(
+        ambient_dim: int,
+        operand: ArithmeticExpression | ScalarKernelExpression
+    ) -> ObjectArray1D[ArithmeticExpression]:
     """
     :returns: the *ambient_dim*-dimensional gradient of *operand*.
     """
-    return from_numpy(grad_mv(ambient_dim, operand).as_vector())
+    if isinstance(operand, ScalarKernelExpression):
+        from sumpy.kernel import AxisSourceDerivative
+
+        return obj_array.new_1d([
+            replace(operand, kernel=AxisSourceDerivative(i, operand.kernel))
+            for i in range(ambient_dim)
+        ])
+    else:
+        return from_numpy(grad_mv(ambient_dim, operand).as_vector())
 
 
 def laplace(ambient_dim: int, operand: ArithmeticExpression) -> ArithmeticExpression:
@@ -1911,20 +1925,20 @@ class ScalarKernelExpression(ExpressionNode):
 
 
 @overload
-def as_expr_kernel(
+def as_kernel_expr(
         kernel: ScalarKernel,
         kernel_arguments: KernelArgumentLike | None = None,
     ) -> ScalarKernelExpression: ...
 
 
 @overload
-def as_expr_kernel(
+def as_kernel_expr(
        kernel: SystemKernel,
        kernel_arguments: KernelArgumentLike | None = None,
    ) -> obj_array.ObjectArrayND[ScalarKernelExpression]: ...
 
 
-def as_expr_kernel(
+def as_kernel_expr(
         kernel: ScalarKernel | SystemKernel,
         *,
         qbx_forced_limit: QBXForcedLimit = None,
@@ -1961,29 +1975,14 @@ def as_expr_kernel(
         raise TypeError(f"unsupported kernel type: {type(kernel)}")
 
 
-@expr_dataclass()
-class Integrate(ExpressionNode):
-    """A deferred surface integral of :attr:`operand`.
-
-    For an eager version, use :func:`integral` directly.
-
-    .. autoattribute:: operand
-    .. autoattribute:: dofdesc
-    """
-
-    operand: ArithmeticExpression
-    dofdesc: DOFDescriptor
-
-
-@for_each_expression
-def integrate(
-        operand: ArithmeticExpression, *,
+def _expand_kernel_expr(
+        ambient_dim: int,
+        dim: int,
+        expr: OperandTc,
+        *,
+        is_inside_integral: bool = False,
         dofdesc: DOFDescriptorLike | None = None,
-    ) -> ArithmeticExpression:
-    return Integrate(operand, as_dofdesc(dofdesc))
-
-
-def make_int_g(expr: OperandTc) -> OperandTc:
+    ) -> OperandTc:
     import pymbolic.primitives as prim
     from sumpy.kernel import SourceTransformationRemover, TargetTransformationRemover
 
@@ -1993,16 +1992,16 @@ def make_int_g(expr: OperandTc) -> OperandTc:
     from pytential.symbolic.mappers import IdentityMapper, flatten
 
     class IntGExpander(IdentityMapper):
-        is_inside_integrate: bool
+        is_inside_integral: bool
         dofdesc: DOFDescriptor
 
         def __init__(
                 self,
                 *,
-                is_inside_integrate: bool = False,
-                dofdesc: DOFDescriptor | None = None,
+                is_inside_integral: bool = False,
+                dofdesc: DOFDescriptorLike | None = None,
             ) -> None:
-            self.is_inside_integrate = is_inside_integrate
+            self.is_inside_integral = is_inside_integral
             self.dofdesc = as_dofdesc(dofdesc)
 
         def map_scalar_kernel_expression(
@@ -2010,27 +2009,23 @@ def make_int_g(expr: OperandTc) -> OperandTc:
             ) -> ArithmeticExpression:
             raise ValueError("bare 'ScalarKernelExpression' is not allowed")
 
-        def map_integrate(self, expr: Integrate) -> ArithmeticExpression:
-            result = IntGExpander(
-                is_inside_integrate=True, dofdesc=expr.dofdesc
-            )(expr.operand)
-
-            if result is expr.operand:
-                raise ValueError(f"'integrate' must wrap a kernel expression: {result}")
+        def map_int_g(self, expr: IntG) -> ArithmeticExpression:
+            result = IdentityMapper.map_int_g(IntGExpander(), expr)
+            if self.is_inside_integral:
+                result = surface_integral(
+                    ambient_dim, dim, result, dofdesc=self.dofdesc
+                )
 
             return result
-
-        def map_int_g(self, expr: IntG) -> ArithmeticExpression:
-            return IdentityMapper.map_int_g(IntGExpander(), expr)
 
         def map_sum(self, expr: prim.Sum) -> ArithmeticExpression:
             results = []
             changed = False
             for child in expr.children:
                 result = self.rec(child)
-                if self.is_inside_integrate and result is child:
-                    raise ValueError(
-                        f"'integrate' must wrap a kernel expression: {result}"
+                if self.is_inside_integral and result is child:
+                    result = surface_integral(
+                        ambient_dim, dim, result, dofdesc=self.dofdesc
                     )
 
                 changed = changed or result is not child
@@ -2044,7 +2039,16 @@ def make_int_g(expr: OperandTc) -> OperandTc:
         def map_product(self, expr: prim.Product) -> ArithmeticExpression:
             result = prim.flattened_product(expr.children)
             if not isinstance(result, prim.Product):
-                return self.rec(result)
+                if isinstance(result, prim.Sum):
+                    return self.rec(result)
+
+                result = IntGExpander(is_inside_integral=False)(result)
+                if self.is_inside_integral:
+                    return surface_integral(
+                        ambient_dim, dim, result, dofdesc=self.dofdesc
+                    )
+
+                return result
 
             # 1. distribute over sums
             factors = list(result.children)
@@ -2055,12 +2059,6 @@ def make_int_g(expr: OperandTc) -> OperandTc:
                     for child in factor.children:
                         term = prim.Product((*factors[:i], child, *factors[i+1:]))
                         result = self.rec(term)
-
-                        if self.is_inside_integrate and result is term:
-                            raise ValueError(
-                                f"'integrate' must wrap a kernel expression: {result}"
-                            )
-
                         changed = changed or result is not term
                         results.append(result)
 
@@ -2076,12 +2074,14 @@ def make_int_g(expr: OperandTc) -> OperandTc:
             ]
 
             if len(kernels) > 1:
-                raise ValueError("cannot multiply 'ScalarKernelExpressions'")
+                raise ValueError("cannot multiply 'ScalarKernelExpression' classes")
 
+            expand = IntGExpander(is_inside_integral=False)
             if not kernels:
-                if self.is_inside_integrate:
-                    raise ValueError(
-                        f"'integrate' must wrap a kernel expression: {expr}"
+                if self.is_inside_integral:
+                    result = prim.flattened_product(expand(f) for f in factors)
+                    return surface_integral(
+                        ambient_dim, dim, result, dofdesc=self.dofdesc
                     )
 
                 return super().map_product(expr)
@@ -2089,7 +2089,7 @@ def make_int_g(expr: OperandTc) -> OperandTc:
             # 3. construct density
             kernel, = kernels
             density = prim.flattened_product(
-                self.rec(factor) for factor in factors if factor is not kernel
+                expand(factor) for factor in factors if factor is not kernel
             )
 
             if prim.is_number(density) and density == 1:
@@ -2115,7 +2115,39 @@ def make_int_g(expr: OperandTc) -> OperandTc:
                 kernel_arguments=kernel.kernel_arguments,
             )
 
-    return flatten(IntGExpander()(expr))
+    result = IntGExpander(
+        is_inside_integral=is_inside_integral, dofdesc=dofdesc
+    )(expr)
+    if is_inside_integral and result is expr:
+        result = surface_integral(
+            ambient_dim, dim, result, dofdesc=dofdesc,
+        )
+
+    return flatten(result)
+
+
+def integral(
+        ambient_dim: int,
+        dim: int,
+        operand: OperandTc,
+        dofdesc: DOFDescriptorLike | None = None,
+    ) -> OperandTc:
+    """An integral of *operand*.
+
+    This will automatically lower :class:`ScalarKernelExpression` to
+    :class:`IntG` and expand any other integrals in the given operand.
+    """
+    return _expand_kernel_expr(
+        ambient_dim, dim, operand,
+        is_inside_integral=True,
+        dofdesc=dofdesc
+    )
+
+
+def expand_kernel_expr(ambient_dim: int, dim: int, expr: OperandTc) -> OperandTc:
+    """Lower :class:`ScalarKernelExpression` to :class:`IntG` in *expr*."""
+    return _expand_kernel_expr(ambient_dim, dim, expr)
+
 
 # }}}
 
@@ -2386,6 +2418,261 @@ class IntG(ExpressionNode):
             ))
 
 
+def int_g_vec(
+        kernel: ScalarKernel,
+        density: OperandTc,
+        qbx_forced_limit: QBXForcedLimit,
+        source: DOFDescriptorLike = None,
+        target: DOFDescriptorLike = None,
+        kernel_arguments: KernelArgumentLike | None = None,
+        **kwargs: Operand) -> OperandTc:
+    """
+    Creates a vector of :class:`IntG` objects from one kernel with source and
+    target derivatives and maps a vector of densities into a vector of
+    :class:`IntG` objects.
+
+    Historically :class:`IntG` objects supported only one source kernel and
+    allowed multiple densities to get a vector of objects as a convenience
+    function. Now that :class:`IntG` objects supports multiple source kernels
+    with one density associated to each source kernel, the previous interface
+    would lead to ambiguity. This function is intended to preserve the
+    "vectorizing" behavior of of the constructor of :class:`IntG`
+    for use cases where that is preferred.
+    """
+    from sumpy.kernel import SourceTransformationRemover, TargetTransformationRemover
+    sxr = SourceTransformationRemover()
+    txr = TargetTransformationRemover()
+
+    target_kernel = sxr(kernel)
+    source_kernels = (txr(kernel),)
+
+    if kernel_arguments is None:
+        kernel_arguments = {}
+
+    if isinstance(kernel_arguments, tuple):
+        kernel_arguments = dict(kernel_arguments)
+
+    if kwargs:
+        kernel_arguments = {**kernel_arguments, **kwargs}
+
+    kernel_arguments = constantdict(kernel_arguments)
+
+    def make_op(operand_i: ArithmeticExpression) -> IntG:
+        return IntG(
+            target_kernel=target_kernel,
+            source_kernels=source_kernels,
+            densities=(operand_i,),
+            qbx_forced_limit=qbx_forced_limit,
+            source=as_dofdesc(source),
+            target=as_dofdesc(target),
+            kernel_arguments=kernel_arguments)
+
+    if isinstance(density, (ObjectArray, MultiVector)):
+        return componentwise(make_op, density)
+    else:
+        return make_op(density)
+
+
+def S(
+        kernel: ScalarKernel,
+        density: OperandTc,
+        qbx_forced_limit: QBXForcedLimit = _unspecified,
+        source: DOFDescriptorLike = None,
+        target: DOFDescriptorLike = None,
+        kernel_arguments: KernelArgumentLike | None = None,
+        ambient_dim: int | None = None,
+        dim: int | None = None,
+        **kwargs: Operand,
+    ) -> OperandTc:
+
+    if qbx_forced_limit is _unspecified:
+        warn("Not specifying 'qbx_forced_limit' on call to 'S' is deprecated. "
+             "Choosing default to '+1'.", stacklevel=2)
+        qbx_forced_limit = +1
+
+    if ambient_dim is None and isinstance(kernel, ScalarKernel):
+        ambient_dim = kernel.dim
+
+    if ambient_dim is None:
+        raise ValueError(
+            "'ambient_dim' must be specified (either through the kernel, or directly")
+
+    if dim is None:
+        dim = ambient_dim - 1
+
+    expr = as_kernel_expr(
+        kernel,
+        qbx_forced_limit=qbx_forced_limit,
+        source=source,
+        target=target,
+        kernel_arguments=as_kernel_arguments(kernel_arguments, **kwargs))
+
+    return integral(ambient_dim, dim, expr * density)
+
+
+def Sp(
+        kernel: ScalarKernel,
+        density: OperandTc,
+        qbx_forced_limit: QBXForcedLimit = _unspecified,
+        source: DOFDescriptorLike | None = None,
+        target: DOFDescriptorLike | None = None,
+        kernel_arguments: KernelArgumentLike | None = None,
+        ambient_dim: int | None = None,
+        dim: int | None = None,
+        **kwargs: Operand,
+    ) -> OperandTc:
+    if qbx_forced_limit is _unspecified:
+        warn("Not specifying 'qbx_forced_limit' on call to 'Sp' is deprecated. "
+             "Choosing default 'avg'.", stacklevel=2)
+        qbx_forced_limit = "avg"
+
+    if ambient_dim is None and isinstance(kernel, ScalarKernel):
+        ambient_dim = kernel.dim
+
+    if ambient_dim is None:
+        raise ValueError(
+            "'ambient_dim' must be specified (either through the kernel, or directly")
+
+    if dim is None:
+        dim = ambient_dim - 1
+
+    n = normal(ambient_dim, dim, dofdesc=target).as_vector()
+    Sk = S(kernel, density,
+           qbx_forced_limit=qbx_forced_limit,
+           source=source,
+           target=target,
+           ambient_dim=ambient_dim,
+           dim=dim,
+           kernel_arguments=kernel_arguments,
+           **kwargs)
+
+    return n @ grad(ambient_dim, Sk)
+
+
+def Spp(
+        kernel: ScalarKernel,
+        density: ArithmeticExpression,
+        qbx_forced_limit: QBXForcedLimit = _unspecified,
+        source: DOFDescriptorLike | None = None,
+        target: DOFDescriptorLike | None = None,
+        kernel_arguments: KernelArgumentLike | None = None,
+        ambient_dim: int | None = None,
+        dim: int | None = None,
+        **kwargs: Operand,
+    ) -> ArithmeticExpression:
+    if qbx_forced_limit is _unspecified:
+        warn("Not specifying 'qbx_forced_limit' on call to 'Spp' is deprecated. "
+             "Choosing default '+1'.", stacklevel=2)
+        qbx_forced_limit = +1
+
+    if ambient_dim is None and isinstance(kernel, ScalarKernel):
+        ambient_dim = kernel.dim
+
+    if ambient_dim is None:
+        raise ValueError(
+            "'ambient_dim' must be specified (either through the kernel, or directly")
+
+    if dim is None:
+        dim = ambient_dim - 1
+
+    n = normal(ambient_dim, dim, dofdesc=target).as_vector()
+    Sk = S(kernel, density,
+           qbx_forced_limit=qbx_forced_limit,
+           source=source,
+           target=target,
+           ambient_dim=ambient_dim,
+           dim=dim,
+           kernel_arguments=kernel_arguments,
+           **kwargs)
+
+    result = 0
+    grad_sk = grad(ambient_dim, Sk)
+    for i in range(ambient_dim):
+        result = result + n[i] * (n @ grad(ambient_dim, grad_sk[i]))
+
+    return result
+
+
+def D(
+        kernel: ScalarKernel,
+        density: OperandTc,
+        qbx_forced_limit: QBXForcedLimit = _unspecified,
+        source: DOFDescriptorLike | None = None,
+        target: DOFDescriptorLike | None = None,
+        kernel_arguments: KernelArgumentLike | None = None,
+        ambient_dim: int | None = None,
+        dim: int | None = None,
+        **kwargs: Operand,
+    ) -> OperandTc:
+    if qbx_forced_limit is _unspecified:
+        warn("Not specifying 'qbx_forced_limit' on call to 'D' is deprecated. "
+             "Choosing default 'avg'.", stacklevel=2)
+        qbx_forced_limit = "avg"
+
+    if ambient_dim is None and isinstance(kernel, ScalarKernel):
+        ambient_dim = kernel.dim
+
+    if ambient_dim is None:
+        raise ValueError(
+            "'ambient_dim' must be specified (either through the kernel, or directly")
+
+    if dim is None:
+        dim = ambient_dim - 1
+
+    n = normal(ambient_dim, dim, dofdesc=source).as_vector()
+    expr = as_kernel_expr(
+        kernel,
+        qbx_forced_limit=qbx_forced_limit,
+        source=source,
+        target=target,
+        kernel_arguments=as_kernel_arguments(kernel_arguments, **kwargs),
+    )
+
+    return integral(ambient_dim, dim, n @ (grad(ambient_dim, expr) * density))
+
+
+def Dp(
+        kernel: ScalarKernel,
+        density: OperandTc,
+        qbx_forced_limit: QBXForcedLimit = _unspecified,
+        source: DOFDescriptorLike | None = None,
+        target: DOFDescriptorLike | None = None,
+        kernel_arguments: KernelArgumentLike | None = None,
+        ambient_dim: int | None = None,
+        dim: int | None = None,
+        **kwargs: Operand,
+    ) -> OperandTc:
+    if qbx_forced_limit is _unspecified:
+        warn("Not specifying 'qbx_forced_limit' on call to 'Dp' is deprecated. "
+             "Choosing default '+1'.", stacklevel=2)
+        qbx_forced_limit = +1
+
+    if ambient_dim is None and isinstance(kernel, ScalarKernel):
+        ambient_dim = kernel.dim
+
+    if ambient_dim is None:
+        raise ValueError(
+            "'ambient_dim' must be specified (either through the kernel, or directly")
+
+    if dim is None:
+        dim = ambient_dim - 1
+
+    n = normal(ambient_dim, dim, dofdesc=target).as_vector()
+    Dk = D(kernel, density,
+           qbx_forced_limit=qbx_forced_limit,
+           source=source, target=target,
+           kernel_arguments=kernel_arguments,
+           ambient_dim=ambient_dim,
+           dim=dim,
+           **kwargs)
+
+    return n @ grad(ambient_dim, Dk)
+
+# }}}
+
+
+# {{{ potential derivatives
+
 _DIR_VEC_NAME = "dsource_vec"
 
 
@@ -2482,90 +2769,6 @@ def int_g_dsource(
     return (dsource*nabla).map(add_dir_vector_to_kernel_arguments)
 
 
-class _unspecified:  # ruff:ignore[non-camel-case-class-name]
-    pass
-
-
-def int_g_vec(
-        kernel: ScalarKernel,
-        density: OperandTc,
-        qbx_forced_limit: QBXForcedLimit,
-        source: DOFDescriptorLike = None,
-        target: DOFDescriptorLike = None,
-        kernel_arguments: KernelArgumentLike | None = None,
-        **kwargs: Operand) -> OperandTc:
-    """
-    Creates a vector of :class:`IntG` objects from one kernel with source and
-    target derivatives and maps a vector of densities into a vector of
-    :class:`IntG` objects.
-
-    Historically :class:`IntG` objects supported only one source kernel and
-    allowed multiple densities to get a vector of objects as a convenience
-    function. Now that :class:`IntG` objects supports multiple source kernels
-    with one density associated to each source kernel, the previous interface
-    would lead to ambiguity. This function is intended to preserve the
-    "vectorizing" behavior of of the constructor of :class:`IntG`
-    for use cases where that is preferred.
-    """
-    from sumpy.kernel import SourceTransformationRemover, TargetTransformationRemover
-    sxr = SourceTransformationRemover()
-    txr = TargetTransformationRemover()
-
-    target_kernel = sxr(kernel)
-    source_kernels = (txr(kernel),)
-
-    if kernel_arguments is None:
-        kernel_arguments = {}
-
-    if isinstance(kernel_arguments, tuple):
-        kernel_arguments = dict(kernel_arguments)
-
-    if kwargs:
-        kernel_arguments = {**kernel_arguments, **kwargs}
-
-    kernel_arguments = constantdict(kernel_arguments)
-
-    def make_op(operand_i: ArithmeticExpression) -> IntG:
-        return IntG(
-            target_kernel=target_kernel,
-            source_kernels=source_kernels,
-            densities=(operand_i,),
-            qbx_forced_limit=qbx_forced_limit,
-            source=as_dofdesc(source),
-            target=as_dofdesc(target),
-            kernel_arguments=kernel_arguments)
-
-    if isinstance(density, (ObjectArray, MultiVector)):
-        return componentwise(make_op, density)
-    else:
-        return make_op(density)
-
-
-def S(
-        kernel: ScalarKernel,
-        density: OperandTc,
-        qbx_forced_limit: QBXForcedLimit = _unspecified,
-        source: DOFDescriptorLike = None,
-        target: DOFDescriptorLike = None,
-        kernel_arguments: KernelArgumentLike | None = None,
-        **kwargs: Operand,
-    ) -> OperandTc:
-
-    if qbx_forced_limit is _unspecified:
-        warn("Not specifying 'qbx_forced_limit' on call to 'S' is deprecated. "
-             "Choosing default to '+1'.", stacklevel=2)
-        qbx_forced_limit = +1
-
-    expr = as_expr_kernel(
-        kernel,
-        qbx_forced_limit=qbx_forced_limit,
-        source=source,
-        target=target,
-        kernel_arguments=as_kernel_arguments(kernel_arguments, **kwargs))
-
-    return make_int_g(expr * density)
-
-
 def tangential_derivative(
             ambient_dim: int,
             operand: ArithmeticExpression,
@@ -2608,133 +2811,6 @@ def normal_second_derivative(
         n.scalar_product(nabla) * d(d.resolve(nabla * d(operand)))
         ))
 
-
-def Sp(
-        kernel: ScalarKernel,
-        density: OperandTc,
-        qbx_forced_limit: QBXForcedLimit = _unspecified,
-        source: DOFDescriptorLike | None = None,
-        target: DOFDescriptorLike | None = None,
-        kernel_arguments: KernelArgumentLike | None = None,
-        ambient_dim: int | None = None,
-        dim: int | None = None,
-        **kwargs: Operand,
-    ) -> OperandTc:
-    if qbx_forced_limit is _unspecified:
-        warn("Not specifying 'qbx_forced_limit' on call to 'Sp' is deprecated. "
-             "Choosing default 'avg'.", stacklevel=2)
-        qbx_forced_limit = "avg"
-
-    if ambient_dim is None and isinstance(kernel, ScalarKernel):
-        ambient_dim = kernel.dim
-
-    if ambient_dim is None:
-        raise ValueError(
-            "'ambient_dim' must be specified (either through the kernel, or directly")
-
-    Sk = S(kernel, density,
-           qbx_forced_limit=qbx_forced_limit,
-           source=source, target=target,
-           kernel_arguments=kernel_arguments, **kwargs)
-    return normal_derivative(ambient_dim, Sk, dim=dim, dofdesc=target)
-
-
-def Spp(
-        kernel: ScalarKernel,
-        density: ArithmeticExpression,
-        qbx_forced_limit: QBXForcedLimit = _unspecified,
-        source: DOFDescriptorLike | None = None,
-        target: DOFDescriptorLike | None = None,
-        kernel_arguments: KernelArgumentLike | None = None,
-        ambient_dim: int | None = None,
-        dim: int | None = None,
-        **kwargs: Operand,
-    ) -> ArithmeticExpression:
-    if qbx_forced_limit is _unspecified:
-        warn("Not specifying 'qbx_forced_limit' on call to 'Spp' is deprecated. "
-             "Choosing default '+1'.", stacklevel=2)
-        qbx_forced_limit = +1
-
-    if ambient_dim is None and isinstance(kernel, ScalarKernel):
-        ambient_dim = kernel.dim
-
-    if ambient_dim is None:
-        raise ValueError(
-            "'ambient_dim' must be specified (either through the kernel, or directly")
-
-    Sk = S(kernel, density,
-           qbx_forced_limit=qbx_forced_limit,
-           source=source, target=target,
-           kernel_arguments=kernel_arguments, **kwargs)
-    return normal_second_derivative(ambient_dim, Sk, dim=dim, dofdesc=target)
-
-
-def D(
-        kernel: ScalarKernel,
-        density: OperandTc,
-        qbx_forced_limit: QBXForcedLimit = _unspecified,
-        source: DOFDescriptorLike | None = None,
-        target: DOFDescriptorLike | None = None,
-        kernel_arguments: KernelArgumentLike | None = None,
-        ambient_dim: int | None = None,
-        dim: int | None = None,
-        **kwargs: Operand,
-    ) -> OperandTc:
-    if qbx_forced_limit is _unspecified:
-        warn("Not specifying 'qbx_forced_limit' on call to 'D' is deprecated. "
-             "Choosing default 'avg'.", stacklevel=2)
-        qbx_forced_limit = "avg"
-
-    if ambient_dim is None and isinstance(kernel, ScalarKernel):
-        ambient_dim = kernel.dim
-
-    if ambient_dim is None:
-        raise ValueError(
-            "'ambient_dim' must be specified (either through the kernel, or directly")
-
-    return int_g_dsource(
-            ambient_dim,
-            normal(ambient_dim, dim, source),
-            kernel,
-            density,
-            qbx_forced_limit=qbx_forced_limit,
-            source=source, target=target,
-            kernel_arguments=kernel_arguments,
-            **kwargs).xproject(0)
-
-
-def Dp(
-        kernel: ScalarKernel,
-        density: OperandTc,
-        qbx_forced_limit: QBXForcedLimit = _unspecified,
-        source: DOFDescriptorLike | None = None,
-        target: DOFDescriptorLike | None = None,
-        kernel_arguments: KernelArgumentLike | None = None,
-        ambient_dim: int | None = None,
-        dim: int | None = None,
-        **kwargs: Operand,
-    ) -> OperandTc:
-    if qbx_forced_limit is _unspecified:
-        warn("Not specifying 'qbx_forced_limit' on call to 'Dp' is deprecated. "
-             "Choosing default '+1'.", stacklevel=2)
-        qbx_forced_limit = +1
-
-    if ambient_dim is None and isinstance(kernel, ScalarKernel):
-        ambient_dim = kernel.dim
-
-    if ambient_dim is None:
-        raise ValueError(
-            "'ambient_dim' must be specified (either through the kernel, or directly")
-
-    Dk = D(kernel, density,
-           qbx_forced_limit=qbx_forced_limit,
-           source=source, target=target,
-           kernel_arguments=kernel_arguments,
-           ambient_dim=ambient_dim,
-           dim=dim,
-           **kwargs)
-
-    return normal_derivative(ambient_dim, Dk, dim=dim, dofdesc=target)
 
 # }}}
 
